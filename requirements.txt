@@ -1,0 +1,11 @@
+streamlit
+plotly
+numpy
+opencv-python
+ultralytics
+boxmot
+transformers
+torch
+torchvision
+filterpy
+pillow

@@ -1,0 +1,20 @@
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python environment
+.venv/
+venv/
+env/
+ENV/
+
+# Model weights
+*.pt
+yolov8n.pt
+
+# IDEs & System files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

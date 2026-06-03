@@ -1,0 +1,154 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\geometry{a4paper, margin=1in}
+
+\title{\textbf{Real-Time Monocular 3D Object Detection \& Temporal Tracking Pipeline}}
+\author{Hardware-Optimized Perception System}
+\date{June 2026}
+
+\lstset{
+    backgroundcolor=\color{lightgray!20},
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    keywordstyle=\color{blue},
+    stringstyle=\color{green!50!black},
+    commentstyle=\color{gray}
+}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+This document details the architecture, mathematical formulations, hardware optimizations, and industrial applications of the Python-based Real-Time Monocular 3D Object Detection and Tracking Pipeline. 
+
+The pipeline runs on resource-constrained environments (such as an NVIDIA RTX 4050 6GB VRAM laptop) and integrates monocular depth estimation with 2D object detection, 3D coordinate projection, and temporal tracking using a Kalman Filter.
+
+\section{Mathematical Formulations}
+
+\subsection{Relative Disparity to Metric Depth Conversion}
+The monocular depth network (\texttt{Depth-Anything-V2}) outputs a dense relative depth (disparity) map. To map a crop of relative disparity $d$ corresponding to a target's 2D bounding box to an absolute metric depth $Z$ in meters, we compute:
+
+\begin{equation}
+Z = \frac{\text{DEPTH\_MULTIPLIER}}{\max(\epsilon, \text{median}(d))}
+\end{equation}
+
+Where:
+\begin{itemize}
+    \item $\text{median}(d)$ is the median value of pixels inside the target's 2D bounding box crop, providing robust depth estimation against edge noise.
+    \item $\text{DEPTH\_MULTIPLIER}$ is a global calibration scale constant (default: $15.0$) mapping arbitrary network disparity scales to meters.
+    \item $\epsilon = 10^{-3}$ is a positive boundary threshold to prevent division-by-zero or negative distance estimates.
+\end{itemize}
+
+\subsection{2D-to-3D Perspective Projection}
+Assuming a pinhole camera model with focal lengths $(f_x, f_y)$ and optical center principal points $(c_x, c_y)$ (in pixels), we project the 2D bounding box center $(u, v)$ and absolute depth $Z$ to 3D coordinates $(X, Y, Z)$ in camera space:
+
+\begin{equation}
+X = \frac{(u - c_x) \cdot Z}{f_x}
+\end{equation}
+
+\begin{equation}
+Y = \frac{(v - c_y) \cdot Z}{f_y}
+\end{equation}
+
+Where:
+\begin{itemize}
+    \item $u, v$: The pixel horizontal column and vertical row coordinates of the target center in the image plane.
+    \item $X, Y, Z$: The 3D coordinates in meters in the camera coordinate frame (where positive $X$ is right, positive $Y$ is down, and positive $Z$ is forward).
+\end{itemize}
+
+\subsection{3D Kalman Filter Tracking and Forecasting}
+To smooth measurement noise and predict future states, we implement a linear 3D Kalman Filter with a constant velocity model.
+
+\subsubsection{State Vector}
+The continuous-time state vector $x$ tracking the 3D position and velocity of each target is defined as:
+\begin{equation}
+x = \begin{bmatrix} X & Y & Z & v_x & v_y & v_z \end{bmatrix}^T
+\end{equation}
+
+\subsubsection{State Transition Matrix}
+Under a constant velocity model, the state transition matrix $F$ for a discrete time step $dt$ is:
+\begin{equation}
+F = \begin{bmatrix}
+1 & 0 & 0 & dt & 0 & 0 \\
+0 & 1 & 0 & 0 & dt & 0 \\
+0 & 0 & 1 & 0 & 0 & dt \\
+0 & 0 & 0 & 1 & 0 & 0 \\
+0 & 0 & 0 & 0 & 1 & 0 \\
+0 & 0 & 0 & 0 & 0 & 1
+\end{bmatrix}
+\end{equation}
+Where $dt = 1/30.0$ seconds (for 30 FPS video frames).
+
+\subsubsection{Measurement Matrix}
+Since we directly observe 3D projected coordinates $z_k = \begin{bmatrix} X_{obs} & Y_{obs} & Z_{obs} \end{bmatrix}^T$, the measurement matrix $H$ is:
+\begin{equation}
+H = \begin{bmatrix}
+1 & 0 & 0 & 0 & 0 & 0 \\
+0 & 1 & 0 & 0 & 0 & 0 \\
+0 & 0 & 1 & 0 & 0 & 0
+\end{bmatrix}
+\end{equation}
+
+\subsubsection{Filter Kinematics}
+At each time step $k$:
+\begin{itemize}
+    \item \textbf{Predict}:
+    \begin{align}
+    x_{k|k-1} &= F x_{k-1|k-1} \\
+    P_{k|k-1} &= F P_{k-1|k-1} F^T + Q
+    \end{align}
+    \item \textbf{Update}:
+    \begin{align}
+    y_k &= z_k - H x_{k|k-1} \\
+    S_k &= H P_{k|k-1} H^T + R \\
+    K_k &= P_{k|k-1} H^T S_k^{-1} \\
+    x_{k|k} &= x_{k|k-1} + K_k y_k \\
+    P_{k|k} &= (I - K_k H) P_{k|k-1}
+    \end{align}
+\end{itemize}
+Where $P$ is the state error covariance matrix, $Q$ is process noise covariance, $R$ is measurement noise covariance, and $K$ is the Kalman Gain.
+
+\subsubsection{Trajectory Path Forecasting}
+To forecast the path $n$ steps into the future, we repeatedly apply the state transition matrix:
+\begin{equation}
+x_{k+n} = F^n x_{k|k}
+\end{equation}
+
+\section{System Architecture \& Optimization}
+The pipeline uses a multi-threaded design to separate input, inference, and rendering:
+\begin{itemize}
+    \item \textbf{Float16 (FP16) Half Precision}: The depth estimation model runs in FP16 precision, reducing VRAM footprint on GPUs.
+    \item \textbf{Thread Safety \& Bounded Queues}: The frame ingestion and GPU inference queues are limited to \texttt{maxsize=2} to prevent RAM overflows.
+    \item \textbf{Automatic Simulation Fallback}: If camera streams fail, a synthetic scene generator computes coordinate projections and fills buffers with road animations.
+\end{itemize}
+
+\section{Industrial Applications}
+\begin{enumerate}
+    \item \textbf{ADAS \& Autonomous Vehicles}: Replaces expensive LiDAR setups with low-cost monocular visual sensors for depth estimation and collision avoidance.
+    \item \textbf{Smart City Infrastructure}: Monitors traffic speed, registers tailgating vehicles, and logs pedestrian coordinates at intersections in real-time.
+    \item \textbf{Warehouse Robotics \& UAVs}: Equips mobile ground robots and drones with relative 3D coordinate estimation and trajectory forecasting for collision avoidance.
+\end{enumerate}
+
+\section{Execution Instructions}
+To verify the math suite and start the pipeline, run the following:
+\begin{lstlisting}[language=bash]
+# Install dependencies
+pip install -r requirements.txt
+
+# Run automated tests
+python verify_math.py
+
+# Launch Streamlit app
+streamlit run app.py
+\end{lstlisting}
+
+\end{document}
